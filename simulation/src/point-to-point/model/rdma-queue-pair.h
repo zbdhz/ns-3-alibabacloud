@@ -8,6 +8,9 @@
 #include <ns3/event-id.h>
 #include <ns3/custom-header.h>
 #include <ns3/int-header.h>
+#include "eecn-ewma-policy.h"
+#include "eecn-window-policy.h"
+#include <map>
 #include <vector>
 
 namespace ns3 {
@@ -31,6 +34,9 @@ public:
 	uint32_t lastPktSize;
 	Callback<void> m_notifyAppFinish;
 	Callback<void> m_notifyAppSent;
+	bool m_sendCompleteNotified = false;
+	EecnWindowPolicy m_eecnPolicy;
+	EecnEwmaPolicy m_eecnEwmaPolicy;
 	/******************************
 	 * runtime states
 	 *****************************/
@@ -128,6 +134,8 @@ public:
 	int32_t m_milestone_rx;
 	uint32_t m_lastNACK;
 	EventId QcnTimerEvent; // if destroy this rxQp, remember to cancel this timer
+	std::map<uint64_t, uint32_t> m_reorderedPackets;
+	EventId m_reorderGapEvent;
 
 	static TypeId GetTypeId (void);
 	RdmaRxQueuePair();

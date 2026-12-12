@@ -7,10 +7,12 @@
 #include "ns3/uinteger.h"
 #include "ns3/double.h"
 #include "switch-node.h"
+#include "eecn-path-tag.h"
 #include "qbb-net-device.h"
 #include "ppp-header.h"
 #include "ns3/int-header.h"
 #include "ns3/simulator.h"
+#include <cinttypes>
 #include <cmath>
 
 namespace ns3 {
@@ -40,6 +42,26 @@ TypeId SwitchNode::GetTypeId (void)
 			UintegerValue(9000),
 			MakeUintegerAccessor(&SwitchNode::m_maxRtt),
 			MakeUintegerChecker<uint32_t>())
+	.AddAttribute("RdmaRandomRoundRobin",
+			"Use a seeded random start per RDMA flow, then rotate through equal-cost ports by packet sequence.",
+			BooleanValue(false),
+			MakeBooleanAccessor(&SwitchNode::m_rdmaRandomRoundRobin),
+			MakeBooleanChecker())
+	.AddAttribute("RdmaPayloadSize",
+			"Full RDMA packet payload in bytes, used to derive the packet ordinal from its byte sequence number.",
+			UintegerValue(9000),
+			MakeUintegerAccessor(&SwitchNode::m_rdmaPayloadSize),
+			MakeUintegerChecker<uint32_t>(1))
+	.AddAttribute("RdmaRoundRobinSeed",
+			"Salt for the per-flow start port when RDMA round robin is enabled.",
+			UintegerValue(1),
+			MakeUintegerAccessor(&SwitchNode::m_rdmaRoundRobinSeed),
+			MakeUintegerChecker<uint32_t>())
+	.AddAttribute("RdmaTrackEgress",
+			"Count admitted RDMA data packets, wire bytes and local ECN marks by egress port.",
+			BooleanValue(false),
+			MakeBooleanAccessor(&SwitchNode::m_rdmaTrackEgress),
+			MakeBooleanChecker())
   ;
   return tid;
 }
@@ -60,7 +82,7 @@ SwitchNode::SwitchNode(){
 		m_u[i] = 0;
 }
 
-int SwitchNode::GetOutDev(Ptr<const Packet> p, CustomHeader &ch){
+int SwitchNode::GetOutDev(Ptr<Packet> p, CustomHeader &ch){
 	// look up entries
 	auto entry = m_rtTable.find(ch.dip);
 
@@ -85,7 +107,31 @@ int SwitchNode::GetOutDev(Ptr<const Packet> p, CustomHeader &ch){
 	else if (ch.l3Prot == 0xFC || ch.l3Prot == 0xFD)
 		buf.u32[2] = ch.ack.sport | ((uint32_t)ch.ack.dport << 16);
 
-	uint32_t idx = EcmpHash(buf.u8, 12, m_ecmpSeed) % nexthops.size();
+	EecnPathTag tag;
+	const bool managed = m_rdmaRandomRoundRobin && ch.l3Prot == 0x11 && p->PeekPacketTag(tag) && tag.count == 0;
+	uint32_t idx;
+	if (managed){
+		// Managed flows: seeded random start, then rotate by packet sequence (or follow the
+		// NIC's weighted path hint). Other traffic keeps classic 5-tuple ECMP.
+		const uint64_t start = EcmpHash(buf.u8, sizeof(buf.u8), m_ecmpSeed ^ m_rdmaRoundRobinSeed);
+		// The byte sequence gives the same ordinal for an original packet and its retransmissions.
+		const uint64_t ordinal = ch.udp.seq / m_rdmaPayloadSize;
+		std::size_t index = (start + ordinal) % nexthops.size();
+		if (tag.path > 0 && tag.path <= nexthops.size())
+			index = tag.path - 1;
+		tag.count = nexthops.size();
+		tag.path = index + 1;
+		p->ReplacePacketTag(tag);
+		idx = index;
+		static const bool diagnostics = std::getenv("SIMAI_EECN_TRACE") != nullptr;
+		if (diagnostics && nexthops.size() > 1)
+			printf("[eecn-route] %llu,%u,%u,%u,%llu,%u,%u,%u\n",
+			       static_cast<unsigned long long>(Simulator::Now().GetNanoSeconds()),
+			       (ch.sip >> 8) & 0xffff, (ch.dip >> 8) & 0xffff, unsigned(ch.udp.sport),
+			       static_cast<unsigned long long>(ch.udp.seq), unsigned(tag.path),
+			       GetId(), nexthops[idx]);
+	} else
+		idx = EcmpHash(buf.u8, 12, m_ecmpSeed) % nexthops.size();
 	return nexthops[idx];
 }
 
@@ -132,6 +178,10 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 			CheckAndSendPfc(inDev, qIndex);
 		}
 		m_bytes[inDev][idx][qIndex] += p->GetSize();
+		if (m_rdmaTrackEgress && ch.l3Prot == 0x11){
+			++m_rdmaEgressPackets[idx];
+			m_rdmaEgressBytes[idx] += p->GetSize();
+		}
 		m_devices[idx]->SwitchSend(qIndex, p, ch);
 	}else
 	{
@@ -190,6 +240,14 @@ void SwitchNode::ClearTable(){
 	m_rtTable.clear();
 }
 
+void SwitchNode::PrintRdmaEgress(FILE* output) const {
+	for (uint32_t port = 0; port < GetNDevices(); ++port){
+		fprintf(output, "%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+				GetId(), port, m_rdmaEgressPackets[port], m_rdmaEgressBytes[port],
+				m_rdmaEcnMarkedPackets[port]);
+	}
+}
+
 // This function can only be called in switch mode
 bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> packet, CustomHeader &ch){
 	SendToDev(packet, ch);
@@ -211,7 +269,10 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 				Ipv4Header h;
 				p->RemoveHeader(ppp);
 				p->RemoveHeader(h);
-				h.SetEcn((Ipv4Header::EcnType)0x03);
+				if (m_rdmaTrackEgress && h.GetProtocol() == 0x11){
+					++m_rdmaEcnMarkedPackets[ifIndex];
+				}
+				h.SetEcn(Ipv4Header::ECN_CE);
 				p->AddHeader(h);
 				p->AddHeader(ppp);
 			}

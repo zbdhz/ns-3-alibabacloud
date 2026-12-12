@@ -9,6 +9,7 @@
 #include "ns3/data-rate.h"
 #include "ns3/pointer.h"
 #include "rdma-hw.h"
+#include "eecn-path-tag.h"
 #include "ppp-header.h"
 #include "qbb-header.h"
 #include "cn-header.h"
@@ -58,6 +59,36 @@ TypeId RdmaHw::GetTypeId (void)
 				BooleanValue(false),
 				MakeBooleanAccessor(&RdmaHw::m_backto0),
 				MakeBooleanChecker())
+		.AddAttribute("RdmaReorderPackets",
+				"Use cumulative ACKs with a bounded reorder buffer for cross-server DCQCN data.",
+				BooleanValue(false),
+				MakeBooleanAccessor(&RdmaHw::m_rdmaReorderPackets),
+				MakeBooleanChecker())
+		.AddAttribute("EecnEnabled",
+				"Enable ECN path feedback.",
+				BooleanValue(false),
+				MakeBooleanAccessor(&RdmaHw::m_eecnEnabled),
+				MakeBooleanChecker())
+		.AddAttribute("EecnEwma",
+				"Use exponentially weighted path feedback when EecnEnabled is set.",
+				BooleanValue(false),
+				MakeBooleanAccessor(&RdmaHw::m_eecnEwma),
+				MakeBooleanChecker())
+		.AddAttribute("EecnAblation",
+				"0: legacy sample batches, 1: window levels, 2: window levels and trends.",
+				UintegerValue(0),
+				MakeUintegerAccessor(&RdmaHw::m_eecnAblation),
+				MakeUintegerChecker<uint32_t>(0, 2))
+		.AddAttribute("EecnWindowNs",
+				"ACK observation window for the EECN ablation in nanoseconds.",
+				UintegerValue(16000),
+				MakeUintegerAccessor(&RdmaHw::m_eecnWindowNs),
+				MakeUintegerChecker<uint32_t>(1))
+		.AddAttribute("RdmaReorderGrace",
+				"Wait this long before requesting retransmission of a gap in the reorder buffer.",
+				TimeValue(MicroSeconds(30)),
+				MakeTimeAccessor(&RdmaHw::m_rdmaReorderGrace),
+				MakeTimeChecker(NanoSeconds(1)))
 		.AddAttribute("EwmaGain",
 				"Control gain parameter which determines the level of rate decrease",
 				DoubleValue(1.0 / 16),
@@ -385,20 +416,31 @@ uint32_t RdmaHw::GetNicIdxOfRxQp(Ptr<RdmaRxQueuePair> q){
 }
 void RdmaHw::DeleteRxQp(uint32_t dip, uint16_t pg, uint16_t dport){
 	uint64_t key = ((uint64_t)dip << 32) | ((uint64_t)pg << 16) | (uint64_t)dport;
-	m_rxQpMap.erase(key);
+	auto it = m_rxQpMap.find(key);
+	if (it != m_rxQpMap.end()){
+		Simulator::Cancel(it->second->m_reorderGapEvent);
+		m_rxQpMap.erase(it);
+	}
 }
 
 int RdmaHw::SendPacketComplete(Ptr<Packet> p, CustomHeader &ch)
 {
+	if (m_rdmaReorderPackets && ch.l3Prot != 0x11)
+		return 0;
 	uint16_t qIndex = ch.udp.pg;
 	uint16_t port = ch.udp.sport;
-	uint32_t seq = ch.udp.seq;
 	// uint8_t cnp = (ch.flags >> qbbHeader::FLAG_CNP) & 1;
 	// int i;
 	Ptr<RdmaQueuePair> qp = GetQp(ch.dip, port, qIndex);
 	if (qp == NULL)
 	{
 		return 0;
+	}
+	if (m_rdmaReorderPackets){
+		uint64_t end = ch.udp.seq + p->GetSize() - ch.GetSerializedSize();
+		if (end != qp->m_size || qp->m_sendCompleteNotified)
+			return 0;
+		qp->m_sendCompleteNotified = true;
 	}
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
@@ -426,26 +468,89 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 		rxQp->m_ecn_source.qfb++;
 	}
 	rxQp->m_ecn_source.total++;
+	if (UseReorderBuffer(ip_to_node_id(Ipv4Address(ch.sip)), ip_to_node_id(Ipv4Address(ch.dip)))){
+		ReceiveReorderedPacket(rxQp, ch, payload_size, ecnbits, p);
+		return 0;
+	}
 	rxQp->m_milestone_rx = m_ack_interval;
 
 	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
-	if (x == 1 || x == 2){ //generate ACK or NACK
-		qbbHeader seqh;
-		seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
-		seqh.SetPG(ch.udp.pg);
-		seqh.SetSport(ch.udp.dport);
-		seqh.SetDport(ch.udp.sport);
-		seqh.SetIntHeader(ch.udp.ih);
-		if (ecnbits)
-			seqh.SetCnp();
+	if (x == 1 || x == 2)
+		SendRxResponse(rxQp, ch, x == 2, ecnbits);
+	return 0;
+}
 
-		Ptr<Packet> newp = Create<Packet>(std::max(60-14-20-(int)seqh.GetSerializedSize(), 0));
-		newp->AddHeader(seqh);
+bool RdmaHw::UseReorderBuffer(uint32_t src, uint32_t dst) const {
+	return m_rdmaReorderPackets && m_cc_mode == 1 && m_ack_interval != 0 &&
+		!m_backto0 && m_gpus_per_server > 0 &&
+		src / m_gpus_per_server != dst / m_gpus_per_server;
+}
+
+void RdmaHw::ReceiveReorderedPacket(Ptr<RdmaRxQueuePair> qp, const CustomHeader &ch,
+		uint32_t size, uint8_t ecn, Ptr<const Packet> packet) {
+	constexpr size_t maxBufferedPackets = 1024;
+	const uint64_t expected = qp->ReceiverNextExpectedSeq;
+	const uint64_t seq = ch.udp.seq;
+	auto &buffer = qp->m_reorderedPackets;
+
+	if (seq == expected){
+		qp->ReceiverNextExpectedSeq += size;
+		while (!buffer.empty() && buffer.begin()->first == qp->ReceiverNextExpectedSeq){
+			qp->ReceiverNextExpectedSeq += buffer.begin()->second;
+			buffer.erase(buffer.begin());
+		}
+		// A new gap gets its own grace period.
+		Simulator::Cancel(qp->m_reorderGapEvent);
+	} else if (seq > expected && buffer.size() < maxBufferedPackets &&
+			buffer.emplace(seq, size).second){
+		++m_rdmaReorderedPackets;
+	} else {
+		// A duplicate carries no new congestion sample. A cumulative ACK
+		// still lets a retransmitter learn the current receive position.
+		ecn = 0;
+		packet = nullptr;
+	}
+
+	if (!buffer.empty() && !qp->m_reorderGapEvent.IsRunning()){
+		qp->m_reorderGapEvent = Simulator::Schedule(m_rdmaReorderGrace,
+			&RdmaHw::ReorderGapTimeout, this, qp, ch);
+	}
+	SendRxResponse(qp, ch, false, ecn, packet);
+}
+
+void RdmaHw::ReorderGapTimeout(Ptr<RdmaRxQueuePair> qp, CustomHeader ch) {
+	if (qp->m_reorderedPackets.empty())
+		return;
+	++m_rdmaReorderNacks;
+	SendRxResponse(qp, ch, true, 0);
+	qp->m_reorderGapEvent = Simulator::Schedule(m_rdmaReorderGrace,
+		&RdmaHw::ReorderGapTimeout, this, qp, ch);
+}
+
+void RdmaHw::SendRxResponse(Ptr<RdmaRxQueuePair> rxQp, const CustomHeader &ch,
+		bool nack, uint8_t ecnbits, Ptr<const Packet> feedback) {
+	// Carry the data packet's path index back to the sender for load balancing.
+	EecnPathTag tag;
+	const bool hasFeedback = m_eecnEnabled && feedback &&
+		feedback->PeekPacketTag(tag) && tag.count > 1;
+	qbbHeader seqh;
+	seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
+	seqh.SetPG(ch.udp.pg);
+	seqh.SetSport(ch.udp.dport);
+	seqh.SetDport(ch.udp.sport);
+	seqh.SetIntHeader(ch.udp.ih);
+	if (ecnbits != 0)
+		seqh.SetCnp();
+
+	Ptr<Packet> newp = Create<Packet>(std::max(60-14-20-(int)seqh.GetSerializedSize(), 0));
+	if (hasFeedback)
+		newp->AddPacketTag(tag);
+	newp->AddHeader(seqh);
 
 		Ipv4Header head;	// Prepare IPv4 header
 		head.SetDestination(Ipv4Address(ch.sip));
 		head.SetSource(Ipv4Address(ch.dip));
-		head.SetProtocol(x == 1 ? 0xFC : 0xFD); //ack=0xFC nack=0xFD
+		head.SetProtocol(nack ? 0xFD : 0xFC);
 		head.SetTtl(64);
 		head.SetPayloadSize(newp->GetSize());
 		head.SetIdentification(rxQp->m_ipid++);
@@ -464,8 +569,6 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 		// 发送给目标 NVSwitch 的报文
 		if(did == m_node->GetId() && m_node->GetNodeType() == 2 && ch.m_tos == 4) m_nic[nic_idx].dev->SwitchAsHostSend();
 		else m_nic[nic_idx].dev->TriggerTransmit();
-	}
-	return 0;
 }
 
 int RdmaHw::ReceiveCnp(Ptr<Packet> p, CustomHeader &ch){
@@ -535,6 +638,8 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 			uint64_t goback_seq = seq / m_chunk * m_chunk;
 			qp->Acknowledge(goback_seq);
 		}
+		if (UseReorderBuffer(qp->GetSrc(), qp->GetDest()))
+			qp->snd_nxt = std::max(qp->snd_nxt, qp->snd_una);
 		if (qp->IsFinished()){
 			QpComplete(qp);
 		}
@@ -542,8 +647,41 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 	if (ch.l3Prot == 0xFD) // NACK
 		RecoverQueue(qp);
 
+	if (m_eecnEnabled && ch.l3Prot == 0xFC && qp->dport < 65000 && !qp->IsFinished()){
+		EecnPathTag tag;
+		const bool tagged = p->PeekPacketTag(tag) && tag.path > 0;
+		static const bool diagnostics = std::getenv("SIMAI_EECN_TRACE") != nullptr;
+		const uint64_t now = Simulator::Now().GetNanoSeconds();
+		EecnWindowPolicy::WindowTrace trace;
+		if (diagnostics) {
+			printf("[eecn-ack] %llu,%u,%u,%u,%u,%u,%u,%u\n",
+			       static_cast<unsigned long long>(now), qp->GetSrc(), qp->GetDest(),
+			       qp->sport, tagged ? tag.path : 0, tag.count, unsigned(cnp),
+			       unsigned(tagged && tag.count > 1));
+			trace = [qp](uint64_t epoch, std::size_t path, uint32_t samples, uint32_t marks,
+			             bool valid, bool coldAlternative, bool previousValid, double previousRate,
+			             int oldWeight, int newWeight, bool consecutive) {
+				printf("[eecn-window] %llu,%u,%u,%u,%zu,%u,%u,%d,%d,%d,%.6f,%d,%d,%d\n",
+				       static_cast<unsigned long long>(epoch), qp->GetSrc(), qp->GetDest(),
+				       qp->sport, path + 1, samples, marks, valid, coldAlternative,
+				       previousValid, previousRate, oldWeight, newWeight, consecutive);
+			};
+		}
+		if (tagged && m_eecnEwma){
+			m_eecnWeightUpdates += qp->m_eecnEwmaPolicy.Observe(now, tag.path - 1, tag.count, cnp);
+		}else if (tagged){
+			auto decision = qp->m_eecnPolicy.Observe(now, tag.path - 1, tag.count, cnp,
+				m_eecnAblation, m_eecnWindowNs, trace);
+			m_eecnWeightUpdates += decision.weightsChanged;
+			m_eecnWindowCc += decision.notifyCc && !cnp;
+			cnp = cnp || decision.notifyCc;
+		}
+	}
+
 	// handle cnp
-	if (cnp){
+	// The last ACK can carry a CE mark after QpComplete has canceled
+	// DCQCN's timers. A completed experimental QP must not re-arm them.
+	if (cnp && !(m_rdmaReorderPackets && m_cc_mode == 1 && qp->IsFinished())){
 		uint64_t key = GetQpKey(qp->dip.Get(), qp->sport, qp->m_pg);
 		qp_cnp[key]++; // update for the number of cnp this qp has received
 		if (m_cc_mode == 1){ // mlx version
@@ -689,6 +827,16 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp){
 	if ((uint64_t)m_mtu < payload_size)
 		payload_size = m_mtu;
 	Ptr<Packet> p = Create<Packet> ((uint32_t)payload_size);
+	// Tag managed (collective) flows so the switch applies the LB policy only to them;
+	// cross-tenant background QPs (dport >= 65000) keep classic ECMP in every mode.
+	if (qp->dport < 65000 && UseReorderBuffer(qp->GetSrc(), qp->GetDest())){
+		EecnPathTag tag;
+		if (m_eecnEnabled && m_eecnEwma)
+			tag.path = qp->m_eecnEwmaPolicy.SelectPath(qp->GetHash());
+		else if (m_eecnEnabled)
+			tag.path = qp->m_eecnPolicy.SelectPath();
+		p->AddPacketTag(tag);
+	}
 	// add SimpleSeqTsHeader
 	SimpleSeqTsHeader seqTs;
 	seqTs.SetSeq (qp->snd_nxt);

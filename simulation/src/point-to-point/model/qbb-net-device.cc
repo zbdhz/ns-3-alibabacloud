@@ -198,6 +198,11 @@ namespace ns3 {
 				BooleanValue(false),
 				MakeBooleanAccessor(&QbbNetDevice::m_dynamicth),
 				MakeBooleanChecker())
+			.AddAttribute("RdmaSeqSendComplete",
+				"Use the RDMA sequence and payload to identify completed sends.",
+				BooleanValue(false),
+				MakeBooleanAccessor(&QbbNetDevice::m_rdmaSeqSendComplete),
+				MakeBooleanChecker())
 			.AddAttribute("PauseTime",
 				"Number of microseconds to pause upon congestion",
 				UintegerValue(5),
@@ -460,9 +465,14 @@ namespace ns3 {
 		m_paused[qIndex] = false;
 		NS_LOG_INFO("Node " << m_node->GetId() << " dev " << m_ifIndex << " queue " << qIndex <<
 			" resumed at " << Simulator::Now().GetSeconds());
-		Ptr<RdmaQueuePair> lastQp = m_rdmaEQ->GetQp(qIndex);
-		if(lastQp->nvls_enable == 1 && m_node->GetNodeType() == 2) SwitchAsHostSend(); 
-		else DequeueAndTransmit();
+		// qIndex is a PFC priority, not a QP index. Only NVLS uses it to look up
+		// the last active QP; guard both the group pointer and the index.
+		if (m_node->GetNodeType() == 2 && m_rdmaEQ->m_qpGrp &&
+		    m_rdmaEQ->m_qpGrp->GetN() > qIndex) {
+			Ptr<RdmaQueuePair> lastQp = m_rdmaEQ->GetQp(qIndex);
+			if (lastQp->nvls_enable == 1) { SwitchAsHostSend(); return; }
+		}
+		DequeueAndTransmit();
 	}
 
 	void
@@ -586,6 +596,8 @@ namespace ns3 {
                 CustomHeader::L2_Header | CustomHeader::L3_Header |
                 CustomHeader::L4_Header);
         packet->PeekHeader(ch);
+        if (m_rdmaSeqSendComplete && ch.l3Prot != 0x11)
+            return;
         m_rdmaSentCb(packet, ch);
     }
 	bool
@@ -616,7 +628,7 @@ namespace ns3 {
 				// std::cout<<" net: "<<this<<" QPindex: "<<qIndex<<" GetBytesLeft "<<lastQp->GetBytesLeft()<<" p->GetSize() "<<p->GetSize()<<std::endl;
 				// std::cout<<" net: "<<this<<" p->GetSize() "<<p->GetSize()<<std::endl;
 				// if(9000>=lastQp->GetBytesLeft()){
-				if(p->GetSize()<9000&&p->GetSize()>60){	//增加判断当前packet是否是ack报文的逻辑。
+				if (m_rdmaSeqSendComplete || (p->GetSize() < 9000 && p->GetSize() > 60)) {
 				// if(lastQp->IsFinished()){s
 					// Simulator::Schedule(txTime,&sendfinsh,this);
 					CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
@@ -663,7 +675,7 @@ namespace ns3 {
 				// std::cout<<" net: "<<this<<" QPindex: "<<qIndex<<" GetBytesLeft "<<lastQp->GetBytesLeft()<<" p->GetSize() "<<p->GetSize()<<std::endl;
 				// std::cout<<" net: "<<this<<" p->GetSize() "<<p->GetSize()<<std::endl;
 				// if(9000>=lastQp->GetBytesLeft()){
-				if(p->GetSize()<9000&&p->GetSize()>60){	//增加判断当前packet是否是ack报文的逻辑。
+				if (m_rdmaSeqSendComplete || (p->GetSize() < 9000 && p->GetSize() > 60)) {
 				// if(lastQp->IsFinished()){s
 					// Simulator::Schedule(txTime,&sendfinsh,this);
 					CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);

@@ -1,6 +1,7 @@
 #ifndef SWITCH_NODE_H
 #define SWITCH_NODE_H
 
+#include <cstdio>
 #include <unordered_map>
 #include <ns3/node.h>
 #include "qbb-net-device.h"
@@ -15,6 +16,13 @@ class SwitchNode : public Node{
 	static const uint32_t pCnt = 1025;	// Number of ports used
 	static const uint32_t qCnt = 8;	// Number of queues/priorities used
 	uint32_t m_ecmpSeed;
+	bool m_rdmaRandomRoundRobin = false;
+	uint32_t m_rdmaPayloadSize = 9000;
+	uint32_t m_rdmaRoundRobinSeed = 1;
+	bool m_rdmaTrackEgress = false;
+	uint64_t m_rdmaEgressPackets[pCnt] = {};
+	uint64_t m_rdmaEgressBytes[pCnt] = {};
+	uint64_t m_rdmaEcnMarkedPackets[pCnt] = {};
 	std::unordered_map<uint32_t, std::vector<int> > m_rtTable; // map from ip address (u32) to possible ECMP port (index of dev)
 	std::set<uint32_t> active_ports;	// record active ports in switch
 
@@ -35,7 +43,7 @@ protected:
 	uint32_t m_ackHighPrio; // set high priority for ACK/NACK
 
 private:
-	int GetOutDev(Ptr<const Packet>, CustomHeader &ch);
+	int GetOutDev(Ptr<Packet>, CustomHeader &ch);
 	void SendToDev(Ptr<Packet>p, CustomHeader &ch);
 	static uint32_t EcmpHash(const uint8_t* key, size_t len, uint32_t seed);
 	void CheckAndSendPfc(uint32_t inDev, uint32_t qIndex);
@@ -48,6 +56,7 @@ public:
 	void SetEcmpSeed(uint32_t seed);
 	void AddTableEntry(Ipv4Address &dstAddr, uint32_t intf_idx);
 	void ClearTable();
+	void PrintRdmaEgress(FILE* output) const;
 	bool SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> packet, CustomHeader &ch);
 	void SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Packet> p);
 

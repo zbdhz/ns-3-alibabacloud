@@ -66,6 +66,10 @@ public:
 	void PrintHostBW(FILE* bw_output, uint32_t bw_mon_interval);
 	void PrintQPRate(FILE* rate_output);
 	void PrintQPCnpNumber(FILE* cnp_output);
+	uint64_t GetRdmaReorderedPackets() const { return m_rdmaReorderedPackets; }
+	uint64_t GetRdmaReorderNacks() const { return m_rdmaReorderNacks; }
+	uint64_t GetEecnWeightUpdates() const { return m_eecnWeightUpdates; }
+	uint64_t GetEecnWindowCc() const { return m_eecnWindowCc; }
 
 	// nvls
 	void enable_nvls();
@@ -184,6 +188,24 @@ public:
 	void SetPintSmplThresh(double p);
 	void HandleAckHpPint(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch);
 	void UpdateRateHpPint(Ptr<RdmaQueuePair> qp, Ptr<Packet> p, CustomHeader &ch, bool fast_react);
+
+private:
+	bool m_rdmaReorderPackets;
+	bool m_eecnEnabled = false;
+	bool m_eecnEwma = false;
+	uint32_t m_eecnAblation = 0;
+	uint32_t m_eecnWindowNs = 16000;
+	uint64_t m_eecnWeightUpdates = 0, m_eecnWindowCc = 0;
+	Time m_rdmaReorderGrace;
+	uint64_t m_rdmaReorderedPackets = 0;
+	uint64_t m_rdmaReorderNacks = 0;
+
+	bool UseReorderBuffer(uint32_t src, uint32_t dst) const;
+	void ReceiveReorderedPacket(Ptr<RdmaRxQueuePair> qp, const CustomHeader &ch,
+			uint32_t size, uint8_t ecn, Ptr<const Packet> packet);
+	void ReorderGapTimeout(Ptr<RdmaRxQueuePair> qp, CustomHeader ch);
+	void SendRxResponse(Ptr<RdmaRxQueuePair> qp, const CustomHeader &ch,
+			bool nack, uint8_t ecn, Ptr<const Packet> feedback = nullptr);
 };
 
 } /* namespace ns3 */
