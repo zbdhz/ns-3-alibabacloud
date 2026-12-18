@@ -19,6 +19,7 @@
 #include <iostream>	// debug
 
 namespace ns3{
+TokenNetworkHooks* tokenNetwork = nullptr;
 
 TypeId RdmaHw::GetTypeId (void)
 {
@@ -287,6 +288,7 @@ void RdmaHw::Setup(QpCompleteCallback cb,SendCompleteCallback send_cb){
 }
 uint32_t ip_to_node_id(Ipv4Address ip) { return (ip.Get() >> 8) & 0xffff; }
 uint32_t RdmaHw::GetNicIdxOfQp(Ptr<RdmaQueuePair> qp){
+    if (tokenNetwork) return tokenNetwork->nic(qp->m_src, qp->dport);
 	uint32_t src = qp->m_src;
 	uint32_t dst = qp->m_dest;
 	if(src / m_gpus_per_server == dst / m_gpus_per_server || m_rtTable_nxthop_nvswitch.count(qp->dip.Get()) != 0){ // src and dst are in the same server, communicate through nvswitch
@@ -408,6 +410,7 @@ Ptr<RdmaRxQueuePair> RdmaHw::GetRxQp(uint32_t sip, uint32_t dip, uint16_t sport,
 }
 
 uint32_t RdmaHw::GetNicIdxOfRxQp(Ptr<RdmaRxQueuePair> q){
+    if (tokenNetwork) return tokenNetwork->nic(m_node->GetId(), q->sport);
 	// BUG就出现在这里了，首先要判断m_rtTable[q->dip]是否存在，若不存在就去判断m_rtTable_nxthop_nvswitch是否存在，如果都不存在，那么就输出错误
 	// auto &v = m_rtTable[q->dip];
 
@@ -485,11 +488,13 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch){
 	rxQp->m_ecn_source.total++;
 	if (UseReorderBuffer(ip_to_node_id(Ipv4Address(ch.sip)), ip_to_node_id(Ipv4Address(ch.dip)))){
 		ReceiveReorderedPacket(rxQp, ch, payload_size, ecnbits, p);
+        if (tokenNetwork) tokenNetwork->prefix(ch, rxQp->ReceiverNextExpectedSeq);
 		return 0;
 	}
 	rxQp->m_milestone_rx = m_ack_interval;
 
 	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
+    if (tokenNetwork) tokenNetwork->prefix(ch, rxQp->ReceiverNextExpectedSeq);
 	if (x == 1 || x == 2)
 		SendRxResponse(rxQp, ch, x == 2, ecnbits);
 	return 0;

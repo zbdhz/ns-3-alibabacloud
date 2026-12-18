@@ -322,6 +322,7 @@ namespace ns3 {
 				TransmitStart(p);
 
 				// update for the next avail time
+                if (tokenNetwork) tokenNetwork->tx(lastQp, m_ifIndex, p->GetSize());
 				m_rdmaPktSent(lastQp, p, m_tInterframeGap);
 			}else { // no packet to send
 				NS_LOG_INFO("PAUSE prohibits send at node " << m_node->GetId());
@@ -522,6 +523,7 @@ namespace ns3 {
 				// std::cout << "id: " << m_node->GetId() << " NIC receive from " << sid << std::endl;
 				if (ch.l3Prot == 0xFC) {
 				}
+                if (tokenNetwork) tokenNetwork->rx(ch, m_node->GetId(), m_ifIndex, packet->GetSize());
 				int ret = m_rdmaReceiveCb(packet, ch);
 				// TODO we may based on the ret do something
 			}

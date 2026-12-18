@@ -16,6 +16,17 @@
 
 namespace ns3 {
 
+// Optional single-clock workload hooks. The transport owns sequence and ACK state.
+struct TokenNetworkHooks {
+    uint32_t (*nic)(uint32_t node, uint16_t service);
+    void (*tx)(Ptr<class RdmaQueuePair>, uint32_t ifIndex, uint32_t bytes);
+    void (*rx)(const CustomHeader&, uint32_t node, uint32_t ifIndex, uint32_t bytes);
+    void (*prefix)(const CustomHeader&, uint64_t contiguous);
+    int (*route)(uint32_t node, const CustomHeader&, const std::vector<int>&);
+    void (*queue)(uint32_t node, int port, uint32_t bytes, int src, bool ce);
+};
+extern TokenNetworkHooks* tokenNetwork;
+
 class RdmaQueuePair : public Object {
 public:
 	Time startTime;

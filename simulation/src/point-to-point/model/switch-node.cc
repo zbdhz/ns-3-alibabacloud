@@ -71,10 +71,6 @@ SwitchNode::SwitchNode(){
 	m_node_type = 1;
 	m_mmu = CreateObject<SwitchMmu>();
 	for (uint32_t i = 0; i < pCnt; i++)
-		for (uint32_t j = 0; j < pCnt; j++)
-			for (uint32_t k = 0; k < qCnt; k++)
-				m_bytes[i][j][k] = 0;
-	for (uint32_t i = 0; i < pCnt; i++)
 		m_txBytes[i] = 0;
 	for (uint32_t i = 0; i < pCnt; i++)
 		m_lastPktSize[i] = m_lastPktTs[i] = 0;
@@ -92,6 +88,7 @@ int SwitchNode::GetOutDev(Ptr<Packet> p, CustomHeader &ch){
 
 	// entry found
 	auto &nexthops = entry->second;
+    if (tokenNetwork && ch.l3Prot == 0x11) return tokenNetwork->route(GetId(), ch, nexthops);
 
 	// pick one next hop based on hash
 	union {
@@ -177,11 +174,11 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 			}
 			CheckAndSendPfc(inDev, qIndex);
 		}
-		m_bytes[inDev][idx][qIndex] += p->GetSize();
 		if (m_rdmaTrackEgress && ch.l3Prot == 0x11){
 			++m_rdmaEgressPackets[idx];
 			m_rdmaEgressBytes[idx] += p->GetSize();
 		}
+        if (tokenNetwork) tokenNetwork->queue(GetId(), idx, p->GetSize(), (ch.sip >> 8) & 0xffff, false);
 		m_devices[idx]->SwitchSend(qIndex, p, ch);
 	}else
 	{
@@ -255,16 +252,17 @@ bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> pack
 }
 
 void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Packet> p){
+    bool marked = false;
 	FlowIdTag t;
 	p->PeekPacketTag(t);
 	if (qIndex != 0){
 		uint32_t inDev = t.GetFlowId();
 		m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());
 		m_mmu->RemoveFromEgressAdmission(ifIndex, qIndex, p->GetSize());
-		m_bytes[inDev][ifIndex][qIndex] -= p->GetSize();
 		if (m_ecnEnabled){
 			bool egressCongested = m_mmu->ShouldSendCN(ifIndex, qIndex);
 			if (egressCongested){
+                marked = true;
 				PppHeader ppp;
 				Ipv4Header h;
 				p->RemoveHeader(ppp);
@@ -280,6 +278,7 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 		//CheckAndSendPfc(inDev, qIndex);
 		CheckAndSendResume(inDev, qIndex);
 	}
+    if (tokenNetwork) tokenNetwork->queue(GetId(), ifIndex, p->GetSize(), -1, marked);
 	if (1){
 		uint8_t* buf = p->GetBuffer();
 		if (buf[PppHeader::GetStaticSize() + 9] == 0x11){ // udp packet
