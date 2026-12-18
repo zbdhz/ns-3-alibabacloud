@@ -178,7 +178,7 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 			++m_rdmaEgressPackets[idx];
 			m_rdmaEgressBytes[idx] += p->GetSize();
 		}
-        if (tokenNetwork) tokenNetwork->queue(GetId(), idx, p->GetSize(), (ch.sip >> 8) & 0xffff, false);
+        if (tokenNetwork && ch.l3Prot == 0x11) tokenNetwork->queue(GetId(), idx, p->GetSize(), (ch.sip >> 8) & 0xffff, false);
 		m_devices[idx]->SwitchSend(qIndex, p, ch);
 	}else
 	{
@@ -278,7 +278,7 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 		//CheckAndSendPfc(inDev, qIndex);
 		CheckAndSendResume(inDev, qIndex);
 	}
-    if (tokenNetwork) tokenNetwork->queue(GetId(), ifIndex, p->GetSize(), -1, marked);
+    if (tokenNetwork && p->GetBuffer()[PppHeader::GetStaticSize() + 9] == 0x11) tokenNetwork->queue(GetId(), ifIndex, p->GetSize(), -1, marked);
 	if (1){
 		uint8_t* buf = p->GetBuffer();
 		if (buf[PppHeader::GetStaticSize() + 9] == 0x11){ // udp packet
