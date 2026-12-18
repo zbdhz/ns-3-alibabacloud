@@ -9,6 +9,7 @@
 #include <ns3/custom-header.h>
 #include <ns3/int-header.h>
 #include "eecn-ewma-policy.h"
+#include "eecn-joint-policy.h"
 #include "eecn-window-policy.h"
 #include <map>
 #include <vector>
@@ -37,6 +38,7 @@ public:
 	bool m_sendCompleteNotified = false;
 	EecnWindowPolicy m_eecnPolicy;
 	EecnEwmaPolicy m_eecnEwmaPolicy;
+	EecnJointPolicy m_eecnJointPolicy;
 	/******************************
 	 * runtime states
 	 *****************************/
@@ -50,6 +52,7 @@ public:
 		bool m_first_cnp; // indicate if the current CNP is the first CNP
 		EventId m_eventDecreaseRate;
 		bool m_decrease_cnp_arrived; // indicate if CNP arrived in the last slot
+		double m_decreaseScale = 1.0;
 		uint32_t m_rpTimeStage;
 		EventId m_rpTimer;
 	} mlx;

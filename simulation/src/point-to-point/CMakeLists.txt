@@ -55,6 +55,7 @@ build_lib(
     model/qbb-remote-channel.h
     model/rdma-driver.h
     model/eecn-ewma-policy.h
+    model/eecn-joint-policy.h
     model/eecn-path-tag.h
     model/eecn-window-policy.h
     model/rdma-queue-pair.h

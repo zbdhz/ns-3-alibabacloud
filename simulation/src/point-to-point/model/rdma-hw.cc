@@ -74,6 +74,21 @@ TypeId RdmaHw::GetTypeId (void)
 				BooleanValue(false),
 				MakeBooleanAccessor(&RdmaHw::m_eecnEwma),
 				MakeBooleanChecker())
+		.AddAttribute("EecnJoint",
+				"Joint ECN mode, including hold (9), ACK arrival (10) and send-generation verification (11).",
+				UintegerValue(0),
+				MakeUintegerAccessor(&RdmaHw::m_eecnJoint),
+				MakeUintegerChecker<uint32_t>(0, EecnJointPolicy::Verify))
+		.AddAttribute("TemporalStride",
+				"ACK index spacing for temporal evidence only (1, 2 or 4).",
+				UintegerValue(1),
+				MakeUintegerAccessor(&RdmaHw::m_temporalStride),
+				MakeUintegerChecker<uint32_t>(1, 4))
+		.AddAttribute("FixedDecreaseScale",
+				"Multiplier of the DCQCN reduction for the fixed and gated ablations.",
+				DoubleValue(1.0),
+				MakeDoubleAccessor(&RdmaHw::m_fixedDecreaseScale),
+				MakeDoubleChecker<double>(0.0, 1.0))
 		.AddAttribute("EecnAblation",
 				"0: legacy sample batches, 1: window levels, 2: window levels and trends.",
 				UintegerValue(0),
@@ -632,12 +647,15 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 	if (m_ack_interval == 0)
 		std::cout << "ERROR: shouldn't receive ack\n";
 	else {
+		const uint64_t prevAck = qp->snd_una;
 		if (!m_backto0){
 			qp->Acknowledge(seq);
 		}else {
 			uint64_t goback_seq = seq / m_chunk * m_chunk;
 			qp->Acknowledge(goback_seq);
 		}
+		if (qp->dport >= 65000)
+			m_backgroundAckBytes += qp->snd_una - prevAck;
 		if (UseReorderBuffer(qp->GetSrc(), qp->GetDest()))
 			qp->snd_nxt = std::max(qp->snd_nxt, qp->snd_una);
 		if (qp->IsFinished()){
@@ -647,6 +665,10 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 	if (ch.l3Prot == 0xFD) // NACK
 		RecoverQueue(qp);
 
+	const bool jointCnp = cnp && m_eecnJoint && qp->dport < 65000 &&
+		!qp->IsFinished() && UseReorderBuffer(qp->GetSrc(), qp->GetDest());
+	double decreaseScale = jointCnp
+		? EecnJointPolicy::Decision{}.Scale(m_eecnJoint, m_fixedDecreaseScale) : 1.0;
 	if (m_eecnEnabled && ch.l3Prot == 0xFC && qp->dport < 65000 && !qp->IsFinished()){
 		EecnPathTag tag;
 		const bool tagged = p->PeekPacketTag(tag) && tag.path > 0;
@@ -667,7 +689,35 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 				       previousValid, previousRate, oldWeight, newWeight, consecutive);
 			};
 		}
-		if (tagged && m_eecnEwma){
+		if (tagged && m_eecnJoint){
+			const auto decision = qp->m_eecnJointPolicy.Observe(now, tag.path - 1, tag.count, cnp,
+			                                                    m_eecnJoint, m_temporalStride, tag.generation);
+			m_temporal.started += decision.started;
+			m_temporal.delayed += decision.delayed;
+			m_temporal.accepted += decision.accepted;
+			m_temporal.enough += decision.enough;
+			if (decision.generation && (decision.started || decision.strongCut || diagnostics))
+				printf("[ecn-verify] %llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.12f,%d,%d\n",
+				       static_cast<unsigned long long>(now), qp->GetSrc(), qp->GetDest(), qp->sport,
+				       unsigned(tag.path), decision.generation, tag.generation, unsigned(cnp),
+				       unsigned(decision.started), unsigned(decision.accepted), unsigned(decision.strongCut),
+				       decision.postSamples, decision.postMarks, decision.priorRate,
+				       decision.oldWeight, decision.newWeight);
+			m_temporal.opportunities += decision.opportunity;
+			m_temporal.triples += decision.triple;
+			m_temporal.threeCe += decision.threeCe;
+			m_temporal.spaced += decision.spaced;
+			m_temporal.both += decision.threeCe && decision.spaced;
+			m_strongPathCuts += decision.strongCut;
+			m_eecnWeightUpdates += decision.oldWeight != decision.newWeight;
+			if (jointCnp)
+				decreaseScale = decision.Scale(m_eecnJoint, m_fixedDecreaseScale);
+			if (diagnostics)
+				printf("[eecn-joint] %llu,%u,%u,%u,%u,%u,%u,%d,%d,%.6f\n",
+				       static_cast<unsigned long long>(now), qp->GetSrc(), qp->GetDest(),
+				       qp->sport, tag.path, decision.valid, decision.hot,
+				       decision.oldWeight, decision.newWeight, decreaseScale);
+		}else if (tagged && m_eecnEwma){
 			m_eecnWeightUpdates += qp->m_eecnEwmaPolicy.Observe(now, tag.path - 1, tag.count, cnp);
 		}else if (tagged){
 			auto decision = qp->m_eecnPolicy.Observe(now, tag.path - 1, tag.count, cnp,
@@ -685,7 +735,7 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 		uint64_t key = GetQpKey(qp->dip.Get(), qp->sport, qp->m_pg);
 		qp_cnp[key]++; // update for the number of cnp this qp has received
 		if (m_cc_mode == 1){ // mlx version
-			cnp_received_mlx(qp);
+			cnp_received_mlx(qp, decreaseScale);
 		} 
 	}
 
@@ -829,12 +879,19 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp){
 	Ptr<Packet> p = Create<Packet> ((uint32_t)payload_size);
 	// Tag managed (collective) flows so the switch applies the LB policy only to them;
 	// cross-tenant background QPs (dport >= 65000) keep classic ECMP in every mode.
+	if (qp->dport >= 65000)
+		m_backgroundTxBytes += payload_size;
 	if (qp->dport < 65000 && UseReorderBuffer(qp->GetSrc(), qp->GetDest())){
+		m_foregroundTxBytes += payload_size;
 		EecnPathTag tag;
-		if (m_eecnEnabled && m_eecnEwma)
+		if (m_eecnEnabled && m_eecnJoint)
+			tag.path = qp->m_eecnJointPolicy.SelectPath(Simulator::Now().GetNanoSeconds(), qp->GetHash());
+		else if (m_eecnEnabled && m_eecnEwma)
 			tag.path = qp->m_eecnEwmaPolicy.SelectPath(qp->GetHash());
 		else if (m_eecnEnabled)
 			tag.path = qp->m_eecnPolicy.SelectPath();
+		if (EecnJointPolicy::IsVerification(m_eecnJoint))
+			tag.generation = qp->m_eecnJointPolicy.Generation();
 		p->AddPacketTag(tag);
 	}
 	// add SimpleSeqTsHeader
@@ -978,7 +1035,10 @@ void RdmaHw::ScheduleUpdateAlphaMlx(Ptr<RdmaQueuePair> q){
 	q->mlx.m_eventUpdateAlpha = Simulator::Schedule(MicroSeconds(m_alpha_resume_interval), &RdmaHw::UpdateAlphaMlx, this, q);
 }
 
-void RdmaHw::cnp_received_mlx(Ptr<RdmaQueuePair> q){
+void RdmaHw::cnp_received_mlx(Ptr<RdmaQueuePair> q, double decreaseScale){
+	// Preserve the strongest response when one DCQCN interval spans multiple paths.
+	q->mlx.m_decreaseScale = q->mlx.m_decrease_cnp_arrived
+		? std::max(q->mlx.m_decreaseScale, decreaseScale) : decreaseScale;
 	q->mlx.m_alpha_cnp_arrived = true; // set CNP_arrived bit for alpha update
 	q->mlx.m_decrease_cnp_arrived = true; // set CNP_arrived bit for rate decrease
 	if (q->mlx.m_first_cnp){
@@ -1008,7 +1068,14 @@ void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q){
 		}
 		if (clamp)
 			q->mlx.m_targetRate = q->m_rate;
-		q->m_rate = std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2));
+		const double scale = q->mlx.m_decreaseScale;
+		const DataRate target = std::max(m_minRate, q->m_rate * (1 - scale * q->mlx.m_alpha / 2));
+		if (q->dport < 65000 && UseReorderBuffer(q->GetSrc(), q->GetDest())){
+			++m_foregroundDecreaseChecks;
+			if (scale < 1.0 && target > std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2)))
+				++m_jointScaledDecreases;
+		}
+		q->m_rate = target;
 		// reset rate increase related things
 		q->mlx.m_rpTimeStage = 0;
 		q->mlx.m_decrease_cnp_arrived = false;

@@ -70,6 +70,17 @@ public:
 	uint64_t GetRdmaReorderNacks() const { return m_rdmaReorderNacks; }
 	uint64_t GetEecnWeightUpdates() const { return m_eecnWeightUpdates; }
 	uint64_t GetEecnWindowCc() const { return m_eecnWindowCc; }
+	uint64_t GetForegroundTxBytes() const { return m_foregroundTxBytes; }
+	uint64_t GetStrongPathCuts() const { return m_strongPathCuts; }
+	struct TemporalStats {
+		uint64_t opportunities = 0, triples = 0, threeCe = 0, spaced = 0, both = 0;
+		uint64_t started = 0, delayed = 0, accepted = 0, enough = 0;
+	};
+	const TemporalStats& GetTemporalStats() const { return m_temporal; }
+	uint64_t GetBackgroundAckBytes() const { return m_backgroundAckBytes; }
+	uint64_t GetBackgroundTxBytes() const { return m_backgroundTxBytes; }
+	uint64_t GetForegroundDecreaseChecks() const { return m_foregroundDecreaseChecks; }
+	uint64_t GetJointScaledDecreases() const { return m_jointScaledDecreases; }
 
 	// nvls
 	void enable_nvls();
@@ -138,7 +149,7 @@ public:
 	void ScheduleUpdateAlphaMlx(Ptr<RdmaQueuePair> q);
 
 	// Mellanox's version of CNP receive
-	void cnp_received_mlx(Ptr<RdmaQueuePair> q);
+	void cnp_received_mlx(Ptr<RdmaQueuePair> q, double decreaseScale = 1.0);
 
 	// Mellanox's version of rate decrease
 	// It checks every m_rateDecreaseInterval if CNP arrived (m_decrease_cnp_arrived).
@@ -193,6 +204,15 @@ private:
 	bool m_rdmaReorderPackets;
 	bool m_eecnEnabled = false;
 	bool m_eecnEwma = false;
+	uint32_t m_eecnJoint = 0;
+	uint32_t m_temporalStride = 1;
+	TemporalStats m_temporal;
+	double m_fixedDecreaseScale = 1.0;
+	uint64_t m_foregroundTxBytes = 0;
+	uint64_t m_strongPathCuts = 0;
+	uint64_t m_backgroundAckBytes = 0, m_backgroundTxBytes = 0;
+	uint64_t m_foregroundDecreaseChecks = 0;
+	uint64_t m_jointScaledDecreases = 0;
 	uint32_t m_eecnAblation = 0;
 	uint32_t m_eecnWindowNs = 16000;
 	uint64_t m_eecnWeightUpdates = 0, m_eecnWindowCc = 0;
