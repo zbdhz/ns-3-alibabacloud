@@ -33,6 +33,9 @@ public:
 	DataRate m_minRate;		//< Min sending rate
 	uint32_t m_mtu;
 	uint32_t m_cc_mode;
+	RdmaBaseline::Mode m_baselineMode = RdmaBaseline::Off;
+	uint32_t m_baselineSeed = 0;
+	RdmaBaseline::Experiment m_cross;
 	double m_nack_interval;
 	uint32_t m_chunk;
 	uint32_t m_ack_interval;

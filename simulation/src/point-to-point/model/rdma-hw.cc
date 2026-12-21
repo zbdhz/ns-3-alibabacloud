@@ -344,6 +344,14 @@ void RdmaHw::AddQueuePair(uint32_t src, uint32_t dest, uint64_t tag, uint64_t si
 	DataRate m_bps = m_nic[nic_idx].dev->GetDataRate();
 	qp->m_rate = m_bps;
 	qp->m_max_rate = m_bps;
+	if (m_baselineMode && qp->dport < 65000 && UseReorderBuffer(src, dest)){
+		NS_ABORT_MSG_IF(!win || !baseRtt, "Foreground baselines require a BDP window and base RTT");
+		qp->m_baseline.Start(m_baselineMode, m_baselineSeed ^ qp->GetHash(),
+			Simulator::Now().GetNanoSeconds(), baseRtt, win, m_mtu, m_cross.cc);
+		qp->tmly.m_curRate = m_bps;
+		if (m_baselineMode == RdmaBaseline::STrackCore || m_cross.cc == RdmaBaseline::Window)
+			qp->SetVarWin(false);
+	}
 	if (m_cc_mode == 1){
 		qp->mlx.m_targetRate = m_bps;
 	}else if (m_cc_mode == 3){
@@ -527,7 +535,8 @@ void RdmaHw::ReceiveReorderedPacket(Ptr<RdmaRxQueuePair> qp, const CustomHeader 
 	}
 
 	if (!buffer.empty() && !qp->m_reorderGapEvent.IsRunning()){
-		qp->m_reorderGapEvent = Simulator::Schedule(m_rdmaReorderGrace,
+		qp->m_reorderGapEvent = Simulator::Schedule(
+			m_cross.wait && ch.udp.dport < 65000 ? MicroSeconds(120) : m_rdmaReorderGrace,
 			&RdmaHw::ReorderGapTimeout, this, qp, ch);
 	}
 	SendRxResponse(qp, ch, false, ecn, packet);
@@ -538,7 +547,8 @@ void RdmaHw::ReorderGapTimeout(Ptr<RdmaRxQueuePair> qp, CustomHeader ch) {
 		return;
 	++m_rdmaReorderNacks;
 	SendRxResponse(qp, ch, true, 0);
-	qp->m_reorderGapEvent = Simulator::Schedule(m_rdmaReorderGrace,
+	qp->m_reorderGapEvent = Simulator::Schedule(
+			m_cross.wait && ch.udp.dport < 65000 ? MicroSeconds(120) : m_rdmaReorderGrace,
 		&RdmaHw::ReorderGapTimeout, this, qp, ch);
 }
 
@@ -644,10 +654,12 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
 	Ptr<QbbNetDevice> dev = m_nic[nic_idx].dev;
+	const uint64_t prevAck = qp->snd_una;
+	if (qp->m_baseline.control != RdmaBaseline::Native)
+		qp->m_baseline.Account(Simulator::Now().GetNanoSeconds(), prevAck);
 	if (m_ack_interval == 0)
 		std::cout << "ERROR: shouldn't receive ack\n";
 	else {
-		const uint64_t prevAck = qp->snd_una;
 		if (!m_backto0){
 			qp->Acknowledge(seq);
 		}else {
@@ -689,6 +701,21 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 				       previousValid, previousRate, oldWeight, newWeight, consecutive);
 			};
 		}
+		if (tagged && qp->m_baseline.mode){
+			auto &control = qp->m_baseline;
+			const uint64_t rtt = now - tag.sentNs;
+			control.Observe(tag.entropy, cnp, rtt);
+			if (control.mode == RdmaBaseline::TimelyRR){
+				ch.ack.ih.ts = tag.sentNs;
+				const DataRate before = qp->m_rate;
+				HandleAckTimely(qp, p, ch);
+				control.cuts += qp->m_rate < before;
+			}else if (control.mode == RdmaBaseline::STrackCore || control.control == RdmaBaseline::Window){
+				const uint32_t win = control.Adjust(now, rtt, cnp, qp->snd_una - prevAck, m_mtu);
+				control.cuts += win < qp->m_win;
+				qp->SetWin(win);
+			}
+		}
 		if (tagged && m_eecnJoint){
 			const auto decision = qp->m_eecnJointPolicy.Observe(now, tag.path - 1, tag.count, cnp,
 			                                                    m_eecnJoint, m_temporalStride, tag.generation);
@@ -719,7 +746,7 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 				       decision.oldWeight, decision.newWeight, decreaseScale);
 		}else if (tagged && m_eecnEwma){
 			m_eecnWeightUpdates += qp->m_eecnEwmaPolicy.Observe(now, tag.path - 1, tag.count, cnp);
-		}else if (tagged){
+		}else if (tagged && !qp->m_baseline.mode){
 			auto decision = qp->m_eecnPolicy.Observe(now, tag.path - 1, tag.count, cnp,
 				m_eecnAblation, m_eecnWindowNs, trace);
 			m_eecnWeightUpdates += decision.weightsChanged;
@@ -731,7 +758,7 @@ int RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader &ch){
 	// handle cnp
 	// The last ACK can carry a CE mark after QpComplete has canceled
 	// DCQCN's timers. A completed experimental QP must not re-arm them.
-	if (cnp && !(m_rdmaReorderPackets && m_cc_mode == 1 && qp->IsFinished())){
+	if (cnp && !qp->m_baseline.UsesRtt() && !(m_rdmaReorderPackets && m_cc_mode == 1 && qp->IsFinished())){
 		uint64_t key = GetQpKey(qp->dip.Get(), qp->sport, qp->m_pg);
 		qp_cnp[key]++; // update for the number of cnp this qp has received
 		if (m_cc_mode == 1){ // mlx version
@@ -819,6 +846,14 @@ void RdmaHw::RecoverQueue(Ptr<RdmaQueuePair> qp){
 }
 
 void RdmaHw::QpComplete(Ptr<RdmaQueuePair> qp){
+	const auto &b = qp->m_baseline;
+	if (b.control != RdmaBaseline::Native)
+		printf("[cross-qp] %u %u %u %u %lu %lu %lu %lu\n", unsigned(b.mode),
+			unsigned(b.control), unsigned(m_cross.hash), unsigned(m_cross.wait),
+			b.area, b.last - b.begin, b.peak, b.high);
+	if (b.mode)
+		printf("[rdma-baseline] %u %lu %lu %lu %lu %lu %lu %lu\n", unsigned(b.mode),
+			b.packets, b.reused, b.samples, b.marked, b.rttSum, b.cuts, qp->m_baseRtt);
 	NS_ASSERT(!m_qpCompleteCallback.IsNull());
 	if (m_cc_mode == 1){
 		Simulator::Cancel(qp->mlx.m_eventUpdateAlpha);
@@ -884,7 +919,18 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp){
 	if (qp->dport < 65000 && UseReorderBuffer(qp->GetSrc(), qp->GetDest())){
 		m_foregroundTxBytes += payload_size;
 		EecnPathTag tag;
-		if (m_eecnEnabled && m_eecnJoint)
+		if (qp->m_baseline.mode){
+			tag.sentNs = Simulator::Now().GetNanoSeconds();
+			auto &b = qp->m_baseline;
+			uint16_t weighted = 0;
+			if (b.control != RdmaBaseline::Native){
+				b.Account(tag.sentNs, qp->snd_una, qp->snd_nxt + payload_size);
+				tag.mapping = m_cross.hash ? EecnPathTag::Hash4 : EecnPathTag::Direct4;
+				if (b.mode == RdmaBaseline::DurationLB || b.mode == RdmaBaseline::ReuseLB)
+					weighted = qp->m_eecnJointPolicy.SelectPath(tag.sentNs, qp->GetHash());
+			}
+			tag.entropy = b.Select(weighted);
+		}else if (m_eecnEnabled && m_eecnJoint)
 			tag.path = qp->m_eecnJointPolicy.SelectPath(Simulator::Now().GetNanoSeconds(), qp->GetHash());
 		else if (m_eecnEnabled && m_eecnEwma)
 			tag.path = qp->m_eecnEwmaPolicy.SelectPath(qp->GetHash());

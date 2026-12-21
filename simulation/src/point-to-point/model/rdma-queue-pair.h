@@ -10,6 +10,7 @@
 #include <ns3/int-header.h>
 #include "eecn-ewma-policy.h"
 #include "eecn-joint-policy.h"
+#include "rdma-baselines.h"
 #include "eecn-window-policy.h"
 #include <map>
 #include <vector>
@@ -39,6 +40,7 @@ public:
 	EecnWindowPolicy m_eecnPolicy;
 	EecnEwmaPolicy m_eecnEwmaPolicy;
 	EecnJointPolicy m_eecnJointPolicy;
+	RdmaBaseline m_baseline;
 	/******************************
 	 * runtime states
 	 *****************************/

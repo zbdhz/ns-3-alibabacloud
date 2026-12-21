@@ -117,10 +117,24 @@ int SwitchNode::GetOutDev(Ptr<Packet> p, CustomHeader &ch){
 		// The byte sequence gives the same ordinal for an original packet and its retransmissions.
 		const uint64_t ordinal = ch.udp.seq / m_rdmaPayloadSize;
 		std::size_t index = (start + ordinal) % nexthops.size();
-		if (tag.path > 0 && tag.path <= nexthops.size())
+		if (tag.mapping != EecnPathTag::Native){
+			NS_ABORT_MSG_IF(nexthops.size() != 4 || tag.entropy > 4,
+				"Crossed experiment requires four logical and physical paths");
+			if (tag.entropy)
+				index = tag.entropy - 1;
+			tag.entropy = index + 1; // Echo the logical ID, never the physical port.
+			if (tag.mapping == EecnPathTag::Hash4){
+				buf.u32[2] ^= uint32_t(tag.entropy);
+				index = EcmpHash(buf.u8, sizeof(buf.u8), m_ecmpSeed ^ m_rdmaRoundRobinSeed) % nexthops.size();
+			}
+		}else if (tag.entropy){
+			// Virtual entropy affects ECMP only. Keep the real RDMA QP tuple intact.
+			buf.u32[2] ^= uint32_t(tag.entropy);
+			index = EcmpHash(buf.u8, sizeof(buf.u8), m_ecmpSeed ^ m_rdmaRoundRobinSeed) % nexthops.size();
+		}else if (tag.path > 0 && tag.path <= nexthops.size())
 			index = tag.path - 1;
 		tag.count = nexthops.size();
-		tag.path = index + 1;
+		tag.path = tag.mapping == EecnPathTag::Native ? index + 1 : tag.entropy;
 		p->ReplacePacketTag(tag);
 		idx = index;
 		static const bool diagnostics = std::getenv("SIMAI_EECN_TRACE") != nullptr;
